@@ -1,0 +1,5 @@
+# Análisis del historial musical con varias fuentes de orígen
+
+Este proyecto tenía como fin **unir los historiales de escucha de música de tres plataformas distintas, Spotify, YoutubeMusic y escucha local (mediante Last.fm)**. Para ello, el código muestra cómo descargar los datos desde la API de Last.fm, cómo normalizar los formatos de las tres plataformas para poder unirlos, y la elaboración de algunas visualizaciones para analizar dichos datos.
+
+En él se usa Python para la descarga de datos desde la API de Last.fm (*1_descargar_historial_lastfm.qmd*) y para el análisis de los datos (*2_limpieza_union_historiales.qmd*), y R (ggplot2) para la visualización de datos (3_analisis_graficos.qmd). Los gráficos son sencillos, en algunos casos borradores, ya que sirvieron como base para las visualizaciones finales creadas en InkScape.

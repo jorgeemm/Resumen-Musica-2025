@@ -1,0 +1,92 @@
+
+# Descargar el historial de Last.fm
+
+Para poder acceder al historial de escuchas musicales guardado en Last.fm se necesita tener una API.
+
+Con las credenciales de esta, se crea un proceso sencillo de descarga de los datos gracias a request.
+
+Las creedenciales de la API (key y nombre de usuario) deben estar en un archivo separado de formato .env y tener el siguiente formato:
+API_KEY="*tu_key*"
+USER="*tu_usuario*"
+
+También se pueden cargar directamente como dos variables dentro de un chunk si así se prefiere. Es más sencillo, pero deja más expuesta la información.
+
+## Pasos previos: cargar librerías y API
+
+**Librerías**
+
+```{python}
+import polars as pl # Crear el df y guardarlo
+from dotenv import load_dotenv # Guardar las crecendiales en el environment
+import os # Acceder a las crecenciales del environment de la sesión
+import requests # Acceder a los datos de la API
+import time # Para usar un tiempo de descanso entre requests y no saturar la API
+```
+
+**Abrir la API**
+
+Primero se abre el archivo .env con las creedenciales de la API de Last.fm, la key y el nombre de usuario. Después se accede a ellas a partir de os.
+
+```{python}
+load_dotenv(
+    dotenv_path = "credenciales_lastfm.env", 
+    override = True) #Carga el archivo en el environment de la sesión
+
+
+api_key = os.getenv("API_KEY") #Extraer los valores del environment
+user = os.getenv("USER")
+url_audioscrobbler = "http://ws.audioscrobbler.com/2.0/"
+```
+
+
+## Función para descargar los datos
+
+```{python}
+all_scrobbles = []
+page = 1
+
+while True:
+    params = {
+        "method": "user.getrecenttracks",
+        "user": user,
+        "api_key": api_key,
+        "format": "json",
+        "limit": 200,  # máximo permitido por request
+        "page": page
+    }
+    
+    r = requests.get(url_audioscrobbler, params = params)
+    data = r.json()
+    
+    # Extraer scrobbles
+    tracks = data.get("recenttracks", {}).get("track", [])
+    if not tracks:
+        break
+    
+    for track in tracks:
+        all_scrobbles.append({
+            "artist": track["artist"]["#text"],
+            "track": track["name"],
+            "album": track["album"]["#text"],
+            "date": track["date"]["#text"],
+            "mbid": track.get("mbid", None) # Un id de cada canción, útil para posteriormente extraer otra información
+        })
+    
+    print(f"Página {page} descargada ({len(tracks)} canciones)")
+    page += 1
+    time.sleep(0.2)  # para no saturar la API
+
+df_historial_lastfm = pl.DataFrame(all_scrobbles)
+
+print(f"✅DataFrame creado: {len(df_historial_lastfm)} canciones registradas")
+```
+
+
+## Guardar los datos en un json
+
+```{python}
+df_historial_lastfm.write_json("0_datos/historial_lastfm.json")
+
+print(f"✅ Historial guardado en historial_lastfm.json")
+```
+

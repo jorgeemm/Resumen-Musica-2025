@@ -1,0 +1,974 @@
+# Limpieza y unión datos
+
+## Pasos previos
+
+**Librerías**
+
+```{python}
+import polars as pl
+from datetime import datetime
+from tinytag import TinyTag # Leer metadatos de archivos de musica locales
+import pathlib
+```
+
+**Datos originales**
+
+En el caso de Spotify se usa el historial extendido, no el simple, ya que contiene más información que puede ser de interés, como el álbum al que pertenede la canción, entre otros.
+
+```{python}
+historial_lastfm = pl.read_json("0_datos/historial_lastfm.json")
+
+historial_yt = pl.read_json("0_datos/historial_ytmusic.json")
+
+# El primero tiene datos entre 2024 y mayo de 2025. El segundo a partir de esta fecha.
+# El tercero es para una cuenta secundaria, usada de forma puntual
+historial_spoty = pl.read_json(
+    "0_datos/historial_spoty_2024-2025_4.json",
+    infer_schema_length = None)
+historial_spoty2 = pl.read_json(
+    "0_datos/historial_spoty_2025_5.json",
+    infer_schema_length = None)
+
+historial_spoty3 = pl.read_json(
+    "0_datos/historial_spoty_2025_v2.json",
+    infer_schema_length = None)
+```
+
+
+## Funciones para la creación de keys de unión
+
+Para unir los df de diferentes orígenes se crea una llave común a todos que tenga la estructura ***cancion_artista***
+
+Tanto el nombre de la canción como el del artista se normalizan durante la creación de dicha key, para así asegurar más uniones.
+
+Asimismo, siguiendo la misma estrategia se crea una **llave secundaria** para los casos donde hay más de un artista por canción. El objetivo es que, si en alguno de los df el orden de los cantantes es distinto, la unión también se produzca. Esta key solo se genera para aquellos casos en los que artista2 no es null.
+
+### Función para normalizar los nombres
+
+La función recibe una expresión de Polars (pl.col("nombre")) y devuelve la misma expresión con todas las transformaciones aplicadas.
+
+```{python}
+def normalizar_nombres(columna: pl.Expr) -> pl.Expr:
+    return (
+        columna
+        .str.to_lowercase() # en minúsculas
+        .str.normalize("NFD") # separar las tildes de sus letras
+        .str.replace_all(r"\p{M}", "") # eliminar TODAS las tildes
+        .str.replace_all(r"[^a-z0-9\s]", "") # eliminar caracteres no alfabéticos/numéricos
+        .str.strip_chars() # eliminar espacios iniciales y finales
+        .str.replace_all(r"\s+", "") # eliminar TODOS los espacios internos
+    )
+```
+
+
+### Función para generar las keys
+
+#### Explicaicón paso 1: separar los artistas en varias columnas
+
+Para no complicar demasiado los df añadiendo un número excesivo de columnas, únicamente se generan dos columnas para los artistas: *artista1* y *artista2*. Se confia en que la mayoría de uniones para las canciones con más de un autor se puedan producir con estas dos. Tendría que variar demasiado el orden de los artistas entre los df para que no fuese así.
+
+Separadores de cantantes:
+
+- **En Last.fm**:
+    - ; -- espacio después pero no antes
+    - feat. -- espacio antes y después
+    - & -- espacio antes y después
+    - , -- espacio después pero no antes
+    - ft. -- espacio antes y después 
+    - con -- espacio antes y después
+    - x -- espacio antes y después
+
+
+Teniendo en cuenta todos estos separadores, se crea un patrón regex que los incluya todos. Como el objetivo es extraer el primer y **segundo** artista se perfecciona el patrón regex para que se aplique en dos ocasiones:
+
+1. ^\s*(.*?)\s* -> Captura lo primero (artista 1)
+2. (?:{separadores}) -> Encuentra el primer separador (no lo guarda)
+3. \s*([^;,&]*?) -> Captura lo siguiente hasta el próximo separador o fin (artista 2)
+
+```{python}
+separadores = r";\s*|:\s*|,\s*| feat\. | & | ft\. | con | Con |~| x "
+
+patron_separador = rf"^\s*(.*?)\s*(?:{separadores})\s*([^;,&]*?)(?:\s*(?:{separadores})|$)"
+```
+
+#### Función final
+
+Primero se separan los artistas según el anterior patrón, después se normaliza la columna con el nombre de las canciones y las dos de artistas y, por último, se generan las dos keys a partir de las columnas normalizadas.
+
+```{python}
+def crear_keys(df: pl.DataFrame, col_artista: str, col_cancion: str) -> pl.DataFrame:
+    # 1. Extracción de artistas y creación de columnas temporales
+    df_procesado = (
+        df.with_columns(
+            pl.col(col_artista)
+            .str.extract_groups(patron_separador)
+            .alias("temp_split")
+        )
+        .unnest("temp_split")
+        .rename({"1": "artista1", "2": "artista2"})
+        .with_columns(
+            # Lógica de respaldo: si artista1 es nulo, usa el original
+            pl.col("artista1").fill_null(pl.col(col_artista))
+        )
+    )
+    
+    # 2. Aplicación de la función de normalización y creación de llaves (keys)
+    df_procesado = df_procesado.with_columns(
+        # Normalizamos usando nuestra primera función
+        normalizar_nombres(pl.col("artista1")).alias("art1_norm"),
+        normalizar_nombres(pl.col("artista2")).alias("art2_norm"),
+        normalizar_nombres(pl.col(col_cancion)).alias("cancion_norm")
+    ).with_columns(
+        # Generamos las keys concatenando la canción y el artista (ya normalizados)
+        (pl.col("cancion_norm") + "_" + pl.col("art1_norm")).alias("key1"),
+        (pl.col("cancion_norm") + "_" + pl.col("art2_norm")).alias("key2")
+    )
+    
+    # 3. Limpieza final: eliminamos las columnas intermedias según solicitado
+    # Solo nos quedamos con las keys y los datos originales si fuera necesario
+    return df_procesado.drop(
+        ["artista1", "artista2",
+        "art1_norm", "art2_norm"])
+```
+
+
+
+
+
+## Last.fm
+
+En primer lugar se filtran los datos para mantener solo los scrobbles posteriores a la fecha en la que se empezó a usar este método para guardar el historial, en este caso el 19 de septiembre de 2025.
+
+- Si se hubiese utilizado todo el año, la fecha desde la que filtrar sería el 1 de enero.
+
+Last.fm no recoge la hora local, sino que en su registro las horas de escucha son una hora antes de las de la zona horaria peninsular. Por eso se le añade una hora, para que los datos sean los reales y evitar posibles distorsiones en los posteriores análisis.
+
+```{python}
+# Primero se convierte en formato de fecha la columna de fecha, que es un string
+historial_lastfm = historial_lastfm.with_columns(
+    pl.col("date")
+    .str.to_datetime(
+        format = "%d %b %Y, %H:%M"
+    )
+    .dt.offset_by("1h") # Se suma una hora
+    .dt.cast_time_unit("ms")
+    .alias("fecha")
+).drop("date")
+
+historial_lastfm = historial_lastfm.filter(
+    pl.col("fecha") >= datetime(2025, 9, 19)
+)
+```
+
+
+### Solucionar fallos en los nombres detectados al hacer las uniones
+
+Fallos en la codificación UTF-8 de algunas canciones (p. ej. "CamarÃ³n de la Isla")
+
+```{python}
+def corregir_codificacion(df: pl.DataFrame) -> pl.DataFrame:
+
+    reemplazos = [
+        # Minúsculas con tilde
+        ("Ã¡", "á"), ("Ã©", "é"), ("Ã­", "í"), ("Ã³", "ó"), ("Ãº", "ú"), ("Ã±", "ñ"),
+        
+        # Mayúsculas con tilde
+        ("Ã", "Á"), ("Ã‰", "É"), ("Ã", "Í"), ("Ã“", "Ó"), ("Ãš", "Ú"), ("Ã'", "Ñ"),
+        
+        # Diéresis
+        ("Ã¼", "ü"), ("Ã¤", "ä"), ("Ã«", "ë"), ("Ã¯", "ï"), ("Ã¶", "ö"),
+        
+        # Graves
+        ("Ã§", "ç"), ("Ã", "à"), ("Ã¨", "è"), ("Ã¬", "ì"), ("Ã²", "ò"), ("Ã¹", "ù"),
+        
+        # Otros
+        ("Ãƒ", "Ã"), ("â‚¬", "€"), ("â‚¹", "₹"),
+    ]
+    
+    df_corregido = df
+    for mal, bien in reemplazos:
+        df_corregido = df_corregido.with_columns([
+            pl.col("track").str.replace_all(mal, bien, literal=True),
+            pl.col("artist").str.replace_all(mal, bien, literal=True),
+            pl.col("album").str.replace_all(mal, bien, literal=True) if "album" in df.columns else pl.col("album")
+        ])
+    
+    return df_corregido
+
+historial_lastfm = corregir_codificacion(historial_lastfm)
+```
+
+
+Fallos en el nombre de algunos artistas:
+
+```{python}
+alias_artistas = {
+    "Dolores y Mazmorras": "Hide Tyson",
+    "We$t Dubai": "West Dubai",
+    "$WE$T DUBAI": "West Dubai",
+    "WE$T DUBAI": "West Dubai"
+}
+
+historial_lastfm = historial_lastfm.with_columns(
+    pl.col("artist")
+      .replace(alias_artistas)
+      .str.replace_all("Easy-S", "EAZYBOI")
+      .alias("artist")
+)
+
+# Tras el diccionario se aplican otros cambios más genéricos
+# Easy y Easy-s se sustituyen en dos bloques porque de lo contrario el -s no se eliminaría, sino que acabaría siendo eaxyboi-s
+historial_lastfm = historial_lastfm.with_columns(
+    pl.col("artist")
+      .str.replace_all("Abhir Hathi", "ABHIR")
+      .str.replace_all("Easy", "EAZYBOI")
+      .str.replace_all("Beef Boy", "Yung Beef")
+      .alias("artist")
+)
+```
+
+Añadir otros artistas en el caso del álbum *La ley del azar*
+
+```{python}
+historial_lastfm = historial_lastfm.with_columns(
+    pl.when(pl.col("album") == "La ley del azar")
+        .then(pl.lit("Hide Tyson; Sokez; Trozos DE Groove"))
+        .otherwise(pl.col("artist"))
+        .alias("artist")
+)
+```
+
+
+### Crear las claves de unión
+
+```{python}
+lastfm_union = crear_keys(historial_lastfm, "artist", "track")
+```
+
+
+### Renombrar las variables y reordenar el df
+
+```{python}
+lastfm_union = lastfm_union.select(
+    pl.col("track").alias("cancion"),
+    pl.col("artist").alias("artista"),
+    "album",
+    "fecha",
+    "key1", "key2"
+)
+```
+
+
+
+
+
+## YoutubeMusic
+
+Transformaciones en los datos:
+
+- Se filtra YoutubeMusic
+- Se extrae el nombre de los artistas en una nueva columna. Aparece dentro de subtitle con el siguiente formato: [{'name': 'Elio Toffana - Topic', 'url': 'https://www.youtube.com/channel/UCh1z1RYd-8m1WUTnBvqFYxg'}]
+- Se eliminan variables innecesarias como las URLs o la plataforma
+
+- Todos los títulos de videos y canciones empiezan con "Has visto " así que se elimina.
+- Se borran sufijos tipo (video), (videoclip), (Visualizer)... de los títulos. Para ello se sustituye todo lo que vaya entre paréntesis por un espacio en blanco.
+- En los casos donde el título del vídeo incluye al cantante, se elimina este (siempre es la estructura Cantante - Canción). Menos para las cancines de Fugitivo (Rico Rossa), ya que en estas es importante el nombre del artista
+- Se borran también de las canciones productores y ft.
+- Se elimina del nombre de los artistas " - Topic", "VEVO" y "Oficial".
+
+- También se pasa la fecha de str a fecha
+
+```{python}
+# 1) Limpieza y reestructuración del df
+yt_union = historial_yt.filter(
+    pl.col("header") == "YouTube Music"
+# Desanidar subtitle para extraer al artista
+    ).with_columns(
+        pl.col("subtitles").list.get(0)
+    ).unnest("subtitles"
+    ).select(
+        pl.col("title").alias("cancion_original"),
+        pl.col("name").alias("artista"),
+        pl.col("time").alias("fecha")
+    )
+
+# 2) Limpieza de  variables
+yt_union = yt_union.with_columns(
+    pl.when(pl.col("cancion_original")
+    .str.contains("fugitivo", literal=False))
+    .then(pl.col("cancion_original"))
+    .otherwise(
+        pl.col("cancion_original")
+        .str.split(" - ")
+        .list.last()
+    )
+
+    # Eliminar los prefijos de los vídeos
+    .str.replace("Has visto ", "")
+
+    # Eliminar texto entre paréntesis
+    .str.replace_all(r"\(.*?\)", "")
+    .str.replace_all("[Official Music Video]", "")
+
+    # Eliminar a los productores
+    .str.replace_all(r"(Prod\.|prod\.).*$", "")
+
+    # Eliminar los featurings
+    .str.replace_all(r"(ft\.|by |feat ).*$", "")
+
+    # Borrar posibles espacios en blanco que hayan quedado tras la transformación
+    .str.strip_chars()
+    .alias("cancion"),
+
+    pl.col("artista")
+    .str.replace(" - Topic", "")
+    .str.replace("VEVO", "")
+    .str.replace("Oficial", "")
+    .str.strip_chars(),
+
+    pl.col("fecha")
+    .str.to_datetime(format="%Y-%m-%dT%H:%M:%S%.3fZ")
+    .alias("fecha")
+)
+```
+
+
+### Crear las claves de unión
+
+Como solo muestra un artista, se elimina la variable key2
+
+```{python}
+yt_union = crear_keys(yt_union, "artista", "cancion").drop("key2")
+```
+
+
+
+
+
+## Spotify
+
+1) Se unen verticalmente los dos df.
+2) Se pasa la fecha de str a datetime
+3) Se filtra todo lo anterior a 2025 y las canciones que no se han escuchado enteras (se han saltado o el tiempo de reproducción es inferior al minuto)
+4) Se dejan solo las columnas de interés
+
+```{python}
+historial_spoty_unido = pl.concat(
+    [historial_spoty, historial_spoty2, historial_spoty3]
+)
+
+historial_spoty_unido = historial_spoty_unido.with_columns(
+    pl.col("ts")
+        .str.to_datetime(format = "%Y-%m-%dT%H:%M:%S%.3fZ")
+        .alias("fecha"),
+    pl.col("spotify_track_uri")
+        .str.replace("spotify:track:", ""), #Eliminar texto repetido en id
+    (pl.col("ms_played")/1000).alias("tiempo_escucha") #Pasar de ms a segundos
+).filter(
+    pl.col("fecha") >= datetime(2025, 1, 1),
+    pl.col("skipped") == False,
+    pl.col("tiempo_escucha") > 60
+).select(
+    pl.col("master_metadata_track_name").alias("cancion"),
+    pl.col("master_metadata_album_artist_name").alias("artista"),
+    pl.col("master_metadata_album_album_name").alias("album"),
+    pl.col("spotify_track_uri").alias("id_spoty"),
+    "episode_name",
+    "episode_show_name",
+    "fecha",
+    "tiempo_escucha"
+)
+```
+
+
+
+4) Algunos de los podcast en realidad son cancione. Por eso, se fusionan las columnas de canción y podcast, así como sus autores.
+Posteriormente se eliminan los que se sabe que sí son podcast (casi todos son de los mismos autores así que se puede filtrar facilmente). Como todo son canciones de C. Tangana del álbun 10/15 y tienen títulos muy similares (canción - C. Tangana), se emplea código regex para eliminar el sufijo de los títulos
+
+
+```{python}
+spoty_union = historial_spoty_unido.with_columns(
+    pl.when(pl.col("cancion").is_null())
+    .then(pl.col("episode_name"))
+    .otherwise("cancion")
+    .alias("cancion"),
+
+    pl.when(pl.col("artista").is_null())
+    .then(pl.col("episode_show_name"))
+    .otherwise(pl.col("artista"))
+    .alias("artista")
+).filter(
+    ~pl.col("artista").is_in([
+        "Hoy en la historia", 
+        "La Azotea: música desde el reposo", 
+        "Los Últimos de la Plaza", 
+        "Quieto todo el mundo", 
+        "Sastre y Maldonado", 
+        "🌶️🌶️🌶️"
+    ])
+).drop("episode_name", "episode_show_name")
+
+
+# Se ajustan los nombres de canciones y artistas de los no-podcast
+# 1. Creamos una lista con los nombres exactos que queremos capturar
+canciones_tangana = [
+    "alligators - c. tangana",
+    "Nada - C. Tangana",
+    "Bolsas - C. Tangana",
+    "Drama - C.Tangana"
+]
+
+spoty_union = spoty_union.with_columns(
+    # Para la CANCIÓN: Queremos quitarle el " - C. Tangana"
+    pl.when(pl.col("cancion").is_in(canciones_tangana))
+    .then(
+        pl.col("cancion")
+        .str.replace(r" - [Cc]\.?\s*[Tt]angana", "") 
+        .str.strip_chars()
+    )
+    .otherwise(pl.col("cancion"))
+    .alias("cancion"),
+    
+    # Para el ARTISTA y el ÁLBUM
+    pl.when(pl.col("cancion").is_in(canciones_tangana))
+    .then(pl.lit("C. Tangana"))
+    .otherwise(pl.col("artista"))
+    .alias("artista"),
+
+    pl.when(pl.col("cancion").is_in(canciones_tangana))
+    .then(pl.lit("10/15"))
+    .otherwise(pl.col("album"))
+    .alias("album")
+)
+```
+
+5) Errores en canción/artista detectadas durante la unión de DFs
+
+```{python}
+spoty_union = spoty_union.with_columns(
+    pl.col("cancion")
+   .str.replace(r"\(feat\..*?\)", "")
+   .str.strip_chars()
+   .alias("cancion") 
+)
+```
+
+6) Se crean las keys
+
+```{python}
+spoty_union = crear_keys(spoty_union, "artista", "cancion").drop("key2")
+```
+
+
+
+
+
+## Diccionario uniones
+
+Antes de proceder a la unión vertical de los tres DFs, se deben homogeneizar los nombres de canciones y artistas. De lo contrario, durante los análisis se mostrarán como canciones diferentes cuando no es así, por lo que los conteos de cantantes, canciones y discos no serán completamente verídicos.
+
+Por eso, siempre que sea posible, se asigna el nombre de la canción y de los artistas de Last.fm a los de YouTubeMusic o Spotify.
+
+
+El proceso es:
+
+1) Hacer un unique de los DFs. Cómo solo se quiere generar un diccionario y el número de escuchas es indiferente, se eliminan los casos repetidos para simplificar los análisis.
+
+```{python}
+spoty_unique = spoty_union.unique(subset=["key1"], keep="first")
+lastfm_unique = lastfm_union.unique(subset=["key1"], keep="first")
+yt_unique = yt_union.unique(subset=["key1"], keep="first")
+```
+
+2) Hacer dos *join* de tipo *inner* para ver qué canciones coinciden entre los DFs. Estos después se unen verticalmente para tener un DF de concordancias.
+
+3) A partir de ese DF, hacer un *anti-join* con el df_unique de la plataforma en cuestión para ver si hay otras coincidencias que por algún motivo no se están detectando.
+
+4) Se buscan los fallos y se cambian. Los errores comunes (p. ej. que aparezca entre paréntesis en el nombre de la canción (Video)) se eliminan al editar la base de datos al comienzo del código. Otros fallos más concretos (nombres de artistas mal escritos, fallos en el título de las canciones...) se corrgien a mano.
+
+    - Para ello se guarda el DF con los casos de no unión en un Excel, se edita a mano y se vuelve a unir. Aunque es un poco lioso, como son muchos cambios, concretos y únicos, es más sencillo que tener que andar escribiendo un mapeo para editar los fallos o introducirlo en un with_columns.
+
+5) Se abre el nuevo archivo de discrepancias, con las concordancias no reconocidas ya corregidas.
+
+6) Se unen los dos df y se genera un diccionario. 
+
+7) Se une el diccionario a la base de datos completa de la plataforma, dejando los nombres de interés (los que son igual que en el DF de Last.fm). Para ello se usa key1, que al editar la base de datos a mano se ha mantenido intacta.
+
+
+### Unión YoutubeMusic - Last.fm
+
+```{python}
+# Primer join: key1 con key1
+join1_yt = yt_unique.join(
+    lastfm_unique,
+    "key1",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key2")
+
+# Segundo join: key1 con key2
+join2_yt = yt_unique.join(
+    lastfm_unique,
+    left_on = "key1",
+    right_on = "key2",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key1_lastfm")
+
+# Concatenar las dos uniones
+match_yt = pl.concat([join1_yt, join2_yt])
+
+# Canciones sin unir
+sin_unir_yt = yt_unique.join(
+    match_yt,
+    "key1",
+    "anti"
+)
+
+#sin_unir_yt.write_excel("0_datos/sin_unir_yt.xlsx")
+```
+
+**Las discrepancias encontradas:**
+
+- Borrar los productores de los títulos de las canciones: todo lo que vaya despúes de Prod. | prod.
+- Lo mismo con ft | ft.
+- En last.fm las canciones de fugitivo tienen la estructura cantante - fugitivo vol xx. Al quitar en YT todo lo que va antes de - se pierde el match.
+- Otros cambios concretos, como fallos puntuales en el nombre de las canciones o de los artistas se han hecho a mano.
+
+
+#### Abrir los datos editados y unir con el df de coincidencias
+
+```{python}
+sin_unir_yt_editado = pl.read_excel("sin_unir_yt.xlsx").select(
+    pl.col("cancion").alias("cancion_buena"),
+    pl.col("artista").alias("artista_bueno"),
+    "key1"
+)
+match_yt = match_yt.select(
+    pl.col("cancion_lastfm").alias("cancion_buena"),
+    pl.col("artista_lastfm").alias("artista_bueno"),
+    "key1"
+)
+
+diccionario_yt = pl.concat([match_yt, sin_unir_yt_editado])
+```
+
+#### Unir el diccionario al DF entero del historial de YTMusic
+
+Después, se dejan únicamente las columnas con los nombres "buenos", es decir, los que son igual que en el DF de last.fm.
+
+```{python}
+historial_yt_def = yt_union.join(
+    diccionario_yt,
+    "key1",
+    "left"
+).filter(
+    pl.col("cancion_buena").is_not_null()
+).select(
+    pl.col("cancion_buena").alias("cancion"),
+    pl.col("artista_bueno").alias("artista"),
+    "fecha"
+)
+
+# Como se está haciendo en varios días, se guarda una copia temporal por si acaso antes de unir las tres bases de datos en una:
+#historial_yt_def.write_json("0_datos/historial_yt_def.json")
+```
+
+
+
+### Unión Spotify - Last.fm
+
+```{python}
+# Primer join: key1 con key1
+join1_spoty = spoty_unique.join(
+    lastfm_unique,
+    "key1",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key2")
+
+# Segundo join: key1 con key2
+join2_spoty = spoty_unique.join(
+    lastfm_unique,
+    left_on = "key1",
+    right_on = "key2",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key1_lastfm")
+
+# Concatenar las dos uniones
+match_spoty = pl.concat([join1_spoty, join2_spoty])
+
+# Canciones sin unir
+sin_unir_spoty = spoty_unique.join(
+    match_spoty,
+    "key1",
+    "anti"
+)
+```
+
+
+**Discrepancias relevantes encontradas**:
+
+- Errores de codificación UTF-8 en las canciones de Last.fm (ej.: Fuente De EnergÃ­a, CamarÃ³n)
+- Cambios en el nombre de algunos artistas (ej.: Abhir Hathy vs Abhir // EAZYBOY vs Easy-S o Easy)
+- Featurings incorporados en el nombre de algunas canciones.
+- En el álbum de *La ley del azar* añadir en Last.fm como cantantes a Sokez y Trozos DE Groove
+
+
+En el caso de Spotify, como hay menos discrepancias al aparecer los nombres más limpios, se cambian con <with_columns> los casos concretos de canciones para las que no concuerda el nombre.
+
+```{python}
+correcciones_canciones_spoty = {
+    "GG EZ (BONUS)": "GG EZ",
+    "Spanish Jigga Freestyle - Live from VEVO NYC, July 18' ": "Spanish Jigga Freestyle",
+    "Por la Raja de Tu Falda": "La Raja De Tu Falda",
+    "Ojitos Rojos - Directo": "Ojitos Rojos (en directo)",
+    "MALAMENTE - Cap.1: Augurio": "CAP.I AUGURIO: Malamente"
+}
+
+historial_spoty_def = spoty_union.with_columns(
+    pl.col("cancion")
+    .replace(correcciones_canciones_spoty)
+    .alias("cancion")
+)
+```
+
+
+
+
+### Unión Spotify - YoutubeMusic
+
+En este caso solo se buscan posibles coincidencias entre los mismatch de YT con last.fm y de spotify con last.fm.
+
+**Procedimiento:**
+
+1) YouTube Music: se vuelven a generar los Dfs de mismatch para tener en cuenta también las correcciones implementadas en los pasos anteriores. *Se trata de un proceso repetitivo, habría que repensarlo para reducir la cantidad de código copiada y la repetición de pasos. La mejor solución habría sido modificar el DF desde Python como en el caso de Spotify en lugar de hacerlo en el Excel, ya que ahora no se pueden ver los cambios realizados. Habría que volver a mirar a mano las discrepancias que se cambiaron.*
+
+```{python}
+# Abrir los datos limpios generados tras la unión con Last.fm, genrar la key y hacer el unique
+
+historial_yt_def = pl.read_json("0_datos/historial_yt_def.json")
+historial_yt_def = crear_keys(
+    historial_yt_def, "artista", "cancion"
+).drop("key2")
+yt_unique = historial_yt_def.unique(subset=["key1"], keep="first")
+
+
+join1_yt = yt_unique.join(
+    lastfm_unique,
+    "key1",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key2")
+
+join2_yt = yt_unique.join(
+    lastfm_unique,
+    left_on = "key1",
+    right_on = "key2",
+    how = "inner",
+    suffix = "_lastfm"
+).drop("key1_lastfm")
+
+match_yt = pl.concat([join1_yt, join2_yt])
+
+sin_unir_yt = yt_unique.join(
+    match_yt,
+    "key1",
+    "anti"
+)
+```
+
+
+
+2) Spotify: se eliminan del DF *sin_unir_sptify* las canciones a las que se ha camciado el nombre y que en realidad si tienen coincidencias.
+
+```{python}
+canciones_a_excluir = [
+    "GG EZ (BONUS)",
+    "Spanish Jigga Freestyle - Live from VEVO NYC, July 18'",
+    "Por la Raja de Tu Falda",
+    "Ojitos Rojos - Directo",
+    "MALAMENTE - Cap.1: Augurio"
+]
+
+sin_unir_spoty = sin_unir_spoty.filter(
+    ~pl.col("cancion").is_in(canciones_a_excluir)
+)
+```
+
+
+3) Ver si hay coincidencias entre los mismatch y revisar a mano los que en principio parezca que no por si en realidad es que sí.
+
+```{python}
+concordancias_yt_spoty = sin_unir_yt.join(
+    sin_unir_spoty,
+    "key1",
+    how = "inner",
+    suffix = "_spotify"
+)
+
+discrepancias_yt_spoty = sin_unir_yt.join(
+    sin_unir_spoty,
+    "key1",
+    "anti"
+)
+
+discrepancias_spoty_yt = sin_unir_spoty.join(
+    sin_unir_yt,
+    "key1",
+    "anti"
+)
+```
+
+Hay casi 300 coincidencias encontradas solas. También hay muchas más que no se han unido por pequeñas discrepancias en los nombres. En estos casos se cambian los nombres de YT Music por los de Spotify.
+
+```{python}
+correcciones_canciones_yt = {
+    "Gigolo Europeo": "Gigolo Europeo (Bounce)",
+    "Osama Bin Guapo": "Osama Bin Guapo (Paw Paw Paw)",
+    "PRIMERA DAMA ": "PRIMERA DAMA (CYBERSEXO)",
+    "fLA$H": "fLASH",
+    "BYE BYE": "Capítulo 4: BYE BYE",
+    "BBS 2.1": "BBS 2.1 (BEETLEJUICE)",
+    "NÚMEROS REDONDOS RMX.": "NÚMEROS REDONDOS RMX - Remix",
+    "Price Tag [Videoclip Oficial] · ALIENS": "Price Tag"
+}
+
+historial_yt_def = historial_yt_def.with_columns(
+    pl.col("cancion")
+        .replace(correcciones_canciones_yt)
+        .alias("cancion"),
+
+    pl.col("artista")
+        .str.replace("TOKYO OFFICIAL", "tokyo")
+        .str.replace("Easy-S", "Eazyboi")
+        .str.replace("Abhir Hathi", "ABHIR")
+        .alias("artista")
+)
+
+historial_yt_def = historial_yt_def.with_columns(
+    pl.when(
+        (pl.col("artista")=="Recycled J") & (pl.col("cancion") == "INTRO"))
+        .then(pl.lit("INTRO (a-Dios)"))
+        .otherwise(pl.col("cancion"))
+        .alias("cancion")
+)
+```
+
+
+
+
+
+## Álbumes físicos
+
+También se tiene en cuenta la escucha (número de veces aproximado) de discos en físico. Para ello se parte del DF de Spotify, que contiene información del álbum al que pertenecen las canciones, y se filtra la base de datos a la que se había hecho el unique.
+
+Antes de guardarlos como objetos independientes en el environment se elimina de spoty_unique las variables que no interesan, para no tener que repetirlo posteriormente álbum por álbum.
+
+```{python}
+discos_fisicos = spoty_unique.select(
+    "cancion", "artista", "album"
+).with_columns(
+    pl.lit("Disco físico")
+    .alias("fuente")
+)
+
+
+mbmc = discos_fisicos.filter(pl.col("album") == "Maracucho Bueno Muere Chiquito")
+
+la_favorita = discos_fisicos.filter(pl.col("album") == "La Favorita")
+
+countach = discos_fisicos.filter(pl.col("album") == "Countach 93")
+
+# Para el disco de Jamila, en una de las ocasiones sí se conoce la fecha.
+# Por ello se generan dos DFs para el disco, uno sin fecha y otro para la ocasion en la que sí se conoce
+jamila = discos_fisicos.filter(pl.col("album") == "Jamila")
+
+
+jamila_fecha = jamila.with_columns(
+    pl.lit(datetime(2025, 12, 30, 13, 0))
+    .dt.cast_time_unit("ms")
+    .alias("fecha")
+)
+```
+
+
+
+
+
+
+## DataFrame final
+
+Una vez asegurado que todos los df tienen los mismos nombres de canciones y cantantes, se produce a la unión vertical de dfs para obtener la base de datos definitiva. En cada uno de los DFs individuales, se seleccionan las columnas de interés y se añade una **nueva columna con la fuente de los datos**.
+
+```{python}
+lastfm_union = lastfm_union.select(
+    "cancion", "artista", "album",
+    "fecha"
+).with_columns(
+    pl.lit("local")
+    .alias("fuente")
+)
+
+historial_spoty_def = historial_spoty_def.select(
+    "cancion", "artista", "album",
+    "fecha", 
+    "tiempo_escucha"
+).with_columns(
+    pl.lit("Spotify")
+    .alias("fuente")
+)
+
+historial_yt_def = historial_yt_def.select(
+    "cancion", "artista",
+    "fecha"
+).with_columns(
+    pl.col("fecha")
+        .str.to_datetime(format="%Y-%m-%d%H:%M:%S%.3f")
+        .alias("fecha")
+).with_columns(
+    pl.lit("YouTube Music")
+    .alias("fuente")
+)
+```
+
+Unión:
+
+```{python}
+historial_def = pl.concat(
+    [
+        lastfm_union,
+        historial_spoty_def,
+        historial_yt_def,
+        *([mbmc] * 3),
+        *([jamila] * 2),
+        jamila_fecha,
+        *([la_favorita] * 2),
+        countach
+    ],
+    how="diagonal"
+)
+
+# Se crea la variable de unión para los group_by en el análisis
+historial_def = crear_keys(
+    historial_def, "artista", "cancion"
+).drop("key2", "cancion_norm").rename({"key1": "key"})
+```
+
+
+
+### Añadir metadatos de las canciones
+
+Para en los casos de YoutubeMusic y LastFM concer la duración de cada canción y, por tanto, el tiempo de escuhca de música.
+
+```{python}
+# 1. Definir la ruta base
+ruta_base = pathlib.Path("C:/0_musica")
+
+# 2. Extensiones permitidas
+extensiones = {".flac", ".mp3"}
+
+metadatos_canciones = []
+
+for archivo in ruta_base.rglob("*"):
+    if archivo.suffix in extensiones:
+        try:
+            tag = TinyTag.get(archivo)
+            metadatos_canciones.append({
+                "track": tag.title,
+                "artist": tag.artist,
+                "album": tag.album,
+                "artista_album": tag.albumartist,
+                "duracion_seg": tag.duration,
+                "anio": tag.year,
+            })
+        except Exception as e:
+            print(f"No se pudo leer {archivo.name}: {e}")
+
+# 3. Crear el DataFrame
+metadatos_canciones = pl.DataFrame(metadatos_canciones)
+```
+
+Se aplican a este nuevo DF las mismas modificaciones que al del historial de Last.fm, al ser los mismos datos y tener los mismos errores y peculiaridades.
+
+```{python}
+
+metadatos_canciones = corregir_codificacion(metadatos_canciones)
+
+
+metadatos_canciones = metadatos_canciones.with_columns(
+    pl.col("artist")
+      .replace(alias_artistas)
+      .str.replace_all("Easy-S", "EAZYBOI")
+      .alias("artist")
+)
+
+metadatos_canciones = metadatos_canciones.with_columns(
+    pl.col("artist")
+      .str.replace_all("Abhir Hathi", "ABHIR")
+      .str.replace_all("Easy", "EAZYBOI")
+      .str.replace_all("Beef Boy", "Yung Beef")
+      .alias("artist"),
+    pl.when(pl.col("album") == "La ley del azar")
+        .then(pl.lit("Hide Tyson; Sokez; Trozos DE Groove"))
+        .otherwise(pl.col("artist"))
+)
+
+metadatos_canciones = crear_keys(
+    metadatos_canciones, "artist", "track"
+).select(
+    pl.col("key1").alias("key"),
+    "album", "artista_album",
+    "duracion_seg",
+    "anio"
+)
+
+```
+
+
+Se unen horizontalmente las nuevas columnas de interés a partir de la key.
+
+```{python}
+historial_def = historial_def.join(
+    metadatos_canciones,
+    "key",
+    "left"
+)
+```
+
+Se reyena la columna de *tiempo_escucha* con la duración completa de las canciones, suponíendose que en la mayoría de casos las canciones se han registrado porque se han escuchado al completo.
+
+- También se rellena la columna de album y se elimina la segunda columna para esta variable.
+
+```{python}
+historial_def = historial_def.with_columns(
+    pl.when(pl.col("tiempo_escucha").is_null())
+        .then(pl.col("duracion_seg"))
+        .otherwise(pl.col("tiempo_escucha"))
+        .alias("tiempo_escucha"),
+    pl.when(pl.col("album").is_null())
+        .then(pl.col("album_right"))
+        .otherwise(pl.col("album"))
+        .alias("album")
+).drop("album_right")
+```
+
+En los casos en los que no se conoce la duración, se ha añadido la media de duración de las canciones para las que sí hay información.
+
+```{python}
+duracion_media = historial_def["tiempo_escucha"].mean()
+
+historial_def = historial_def.with_columns(
+    pl.when(pl.col("tiempo_escucha").is_null())
+        .then(pl.lit(duracion_media, allow_object=True))
+        .otherwise(pl.col("tiempo_escucha"))
+        .alias("tiempo_escucha")
+)
+```
+
+### Guardar
+
+```{python}
+historial_def.write_json("0_datos/historial_musica_2025_completo.json")
+```

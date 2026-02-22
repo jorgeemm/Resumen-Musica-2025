@@ -1,0 +1,783 @@
+---
+title: "Análisis y Gráficos"
+format: html
+editor: visual
+---
+
+## Previa
+
+### Librerías
+
+```{r}
+#| message: false
+#| warning: false
+library(tidyverse)
+library(jsonlite)
+library(stringi)
+library(svglite)
+library(ggtext)
+library(showtext)
+```
+
+### Datos
+
+Se ajusta la variable fecha, que se ha abierto como character en lugar de como fecha (POSIXct).
+
+```{r}
+historial_original <- fromJSON("0_datos/historial_musica_2025_completo.json") %>% 
+  mutate(fecha = ymd_hms(fecha))
+```
+
+### Ajustes generales gráficos
+
+Definición de los colores comunes
+
+```{r}
+paleta_colores <- c(
+  # Plataformas musicales:
+  "local" = "#5FEAFF",
+  "Spotify" = "#2ace5e",
+  "Spotify1" = "#2ace5e",
+  "Spotify2" = "#2ace5e",
+  "YouTube Music" = "#fe0033",
+  
+  # Periodos de trabajo:
+  "Año" = "#5FEAFF",
+  "Pre-trabajo" = "#D7FAFF",
+  "Trabajando" = "#5E205D"
+)
+```
+
+Tema personalizado base para los gráficos. Es un tema con el fondo negro y la letra en blanco, para ver cómo se vería en la infografía final, que tendrá fondo negro.
+
+```{r}
+font_add_google("Roboto Slab", "roboto-slab")
+font_add_google("Montserrat", "montserrat")
+showtext_auto()
+
+tema_personalizado <- function(base_size = 10) {
+  
+  theme_minimal(base_size = base_size, base_family = "montserrat") + 
+    theme(
+      # --- Títulos y subtítulos ---
+      plot.title.position   = "plot",
+      plot.caption.position = "plot",
+      plot.title = element_markdown(
+        family = "roboto-slab", face = "bold", 
+        size = base_size * 2.2, hjust = 0, margin = margin(b = 10)
+      ),
+      plot.subtitle = element_markdown(
+        family = "roboto-slab", color = "#9b9b9b",
+        size = base_size * 1.5, 
+        hjust = 0, margin = margin(b = 0)
+      ),
+      
+      # --- Panel y Cuadrícula (Grids) ---
+      panel.grid.minor = element_blank(), 
+      panel.grid.major = element_blank(),
+      
+      # --- Ejes y Etiquetas de Facetas ---
+      axis.text.x = element_text(margin = margin(t = 0)),
+      strip.text  = element_text(
+        face = "bold", hjust = 0, margin = margin(3, 1, 3, 1)
+      ),
+      
+      # --- Configuración de Modo Oscuro ---
+      # Fondo del área de datos
+      panel.background = element_rect(fill = "black", color = NA),
+      # Fondo de todo el gráfico
+      plot.background = element_rect(fill = "black", color = NA),
+      # Color de textos y ejes
+      text      = element_text(color = "white"),
+      axis.text = element_text(color = "white"),
+      
+      # --- Leyenda ---
+      legend.position   = "none",
+      legend.background = element_rect(fill = "black"),
+      legend.key        = element_rect(fill = "black")
+    )
+}
+```
+
+## Datos de artistas
+
+Como algunas canciones tienen más de una persona en la columna de artistas, ya sea porque son colaboraciones o porque aparecen también los productores, en los análisis por artista no se analizaría correctamente si no se separan. Proceso:
+
+-   Ver qué separadores hay y generar una fila por cada artista.
+
+-   Crear una variable con el nombre del artista normalizado para evitar fallos por pequeñas discrepancias durante los análisis
+
+```{r}
+separadores = "; |: |, | feat\\. | & | ft\\. | con | Con |~| x | y "
+
+df_artista <- historial_original %>%
+  # 1. Separar en columnas
+  separate_longer_delim(artista, delim = regex(separadores))%>%
+  # 2. Crear la columna con los nombres normalizados
+  mutate(artista_norm = artista %>% 
+           str_to_lower() %>% 
+           stri_trans_general("Latin-ASCII") %>%
+           str_remove_all("[[:punct:]]") %>%
+           str_squish() %>% 
+           str_replace_all(" ", ""))
+```
+
+## Estadísticas generales
+
+### Minutos de música escuchados
+
+```{r}
+historial_original %>%
+  summarise(
+    minutos_escuchados = (sum(tiempo_escucha))/60,
+    horas_escuchadas = minutos_escuchados/60,
+    dias_escuchados = horas_escuchadas/24
+)
+```
+
+### Top canciones
+
+**Canciones escuchadas**
+
+```{r}
+historial_original %>%
+  summarise(
+    canciones_totales = n(),
+    canciones_diferentes = n_distinct(key)
+  )
+```
+
+**Top**
+
+```{r}
+top_canciones = historial_original %>% 
+  group_by(key) %>% 
+  summarise(
+    veces_escuchada = n(),
+    cancion = first(cancion),
+    artista = first(artista)) %>% 
+  arrange(desc(veces_escuchada)) %>% 
+  mutate(posicion = min_rank(desc(veces_escuchada))) %>%
+  select(posicion, cancion, artista, veces_escuchada, key)
+
+print(top_canciones)
+```
+
+### Top cantantes
+
+*El top no es completamente fiel a la realidad, ya que los datos de Spotify no incluyen colaboraciones sino que solo dan un cantante por canción. Como consecuencia, algunos pueden estar infrarepresentados.*
+
+```{r}
+top_cantantes = df_artista %>% 
+  group_by(artista_norm) %>% 
+  summarise(
+    artista = first(artista),
+    canciones_escuchadas = n(),
+    tiempo_escuchado = sum(tiempo_escucha)/60,
+    tiempo_escuchado_hora = tiempo_escuchado/60
+    ) %>% 
+  arrange(desc(canciones_escuchadas)) %>% 
+  mutate(posicion = min_rank(desc(canciones_escuchadas))) %>%
+  select(posicion, artista, 
+         canciones_escuchadas, tiempo_escuchado, tiempo_escuchado_hora)
+
+print(top_cantantes)
+```
+
+## Evolución de la música escuchada
+
+### Línea de tendencia
+
+**Preparación de los datos:**
+
+-   Se agrupa por día y plataforma de escucha.
+
+-   Se generan los valores de la recta de tendencia para cada uno de los días y plataforma.
+
+-   Como al hacer el gráfico se unen los puntos de todas las líneas, aparece rara la tendencia de Spotify ya que se escuchó a principios de año y al final, pero durante varios meses centrales no. Por eso se divide en Spotify1 y Spotify2 para evitar esta distorsión y que aparezca como dos líneas separadas.
+
+-   Se distinguen tres periodos de escucha musical (P1 - Spotify, P2 - YTMusic, P3 - Local + Spotify puntual). Como consecuencia de la existencia de dos plataformas en P3, la línea de tendencia suavizada se distorsiona, mostrándose valores inferiores a los que se deberían mostrar cuando coinciden las dos plataformas de escucha.
+
+    Para solucionar este problema, y que la línea refleje la tendencia real, se editan los datos dentro del geom_smooth, agrupando solo por día y calculando la suma de minutos.
+
+-   En P3 Spotify se ha usado en días muy puntuales, pero como el gráfico de área / línea une los puntos que existan, parece que se usa siempre. Para evitar esa distorsión, se fuerza a que aparezca Spotify2 en todos los días del tercer periodo, con valores de 0 como relleno.
+
+    Solo se hace con Spotify2 porque en el resto, al no haber distorsiones tan grandes, el gráfico queda extraño al bajar tanto a 0 y subir. Un solo día sin escucha añade mucho ruido al gráfico. Además, para los detalles de días sin escuchas ya está el gráfico de calendario.
+
+```{r}
+#| warning: false
+evol_temporal <- historial_original %>% 
+  # Se elimina la categoría Disco físico, que no tiene fecha asignada.
+  filter(!is.na(fecha)) %>% 
+  
+  # Modificar el formato de la fecha y diferenciar Spotify de P1 y P3
+  mutate(
+    dia_mes = as_date(fecha),
+    fuente = case_when(
+      fuente == "Spotify" & fecha < as_date("2025-09-13") ~ "Spotify1",
+      fuente == "Spotify" & fecha >= as_date("2025-09-13") ~ "Spotify2",
+      TRUE ~ fuente
+    )
+    ) %>% 
+  group_by(dia_mes, fuente) %>% 
+  summarise(mins_diarios = sum(
+    tiempo_escucha, na.rm = TRUE)/60, 
+    .groups = "drop") %>% 
+  
+  # Se completan los datos para que lleguen a 0 cuando no se escuche música
+  complete(
+    dia_mes = seq.Date(min(dia_mes, na.rm = TRUE), 
+                       max(dia_mes, na.rm = TRUE), 
+                       by = "day"), 
+    fuente, 
+    fill = list(mins_diarios = 0)
+  ) %>% 
+  
+  # Se deje este complete solo para Spotify2
+  filter(
+    mins_diarios != 0 | fuente == "Spotify2",
+    !(fuente == "Spotify2" & dia_mes < as_date("2025-09-13"))
+    )
+```
+
+**Gráfico:**
+
+```{r}
+evol_temporal %>% 
+  ggplot(aes(
+    y = mins_diarios,
+    x = dia_mes
+  )) + 
+  
+  geom_area(
+    aes(fill = fuente, color = fuente),
+    alpha = 0.2,
+    linewidth = 0.0001
+  ) +
+  
+  # Añadimos la línea de tendencia normalizada con los datos editados
+  geom_smooth(
+    data = evol_temporal %>% 
+      group_by(dia_mes) %>% 
+      summarise(total_dia = sum(mins_diarios)),
+    aes(
+      x = dia_mes,
+      y = total_dia
+    ),
+    method = "loess", 
+    span = 0.3, 
+    se = FALSE,
+    linewidth = 1.1,
+    color = "white") +
+
+  
+  ########## MODIFICACIONES ESTÉTICAS ##########
+  # Etiquetas del eje x mes a mes
+  scale_x_date(
+    date_breaks = "1 month",
+    date_labels = "%B"
+  ) +
+  
+  # Etiquetas eje y 
+  scale_y_continuous(breaks = seq(0,300, by=50)) +
+  
+  # Colores
+  scale_fill_manual(
+    values = paleta_colores
+  ) +
+  scale_color_manual(
+    # Para que no destaque el borde sino que parezca que forma parte del área.
+    # Mejor así que quitando la línea porque si no los máximos no se apreciarían.
+    # Como son picos muy grandes, el área por si solo no los muestra.
+    values = alpha(paleta_colores, 0.35)
+  ) +
+  
+  # Tema base
+  tema_personalizado()
+```
+
+Guardar el gráfico
+
+```{r}
+#ggsave(
+#  "1_graficos/evol_minutos_escucha.svg",
+#  plot = last_plot()
+#)
+```
+
+### Calendario
+
+**Preparación de los datos:**
+
+-   Se generan las variables de mes, día de la semana y semana del mes para la ordenación posterior en la cuadrícula del calendario.
+
+-   Se calcula la plataforma de P3 para la que hay más minutos de escucha cada día, dejando únicamente ese valor en la plataforma.
+
+-   Se suman los minutos de los días con más de una plataforma.
+
+```{r}
+calendario_heatmap <- evol_temporal %>% 
+  
+  # Variables temporales
+  mutate(
+    mes = month(dia_mes, label = TRUE, abbr = FALSE),
+    dia_semana = wday(dia_mes, label = TRUE, abbr = TRUE, week_start = 1),
+    semana_mes = (day(dia_mes) - 1) %/% 7 + 1
+  ) %>%
+  
+  group_by(dia_mes, mes, dia_semana, semana_mes) %>% 
+  summarise(
+    # Ver la plataforma predominante en P3
+    fuente = fuente[which.max(mins_diarios)],
+    # Sumar días duplicados en P3
+    mins_diarios = sum(mins_diarios), .groups = "drop") %>% 
+  
+  # Limpoieza del df: se borran los casos donde mins_diarios es 0
+  filter(mins_diarios != 0)
+```
+
+**Gráfico:**
+
+```{r}
+calendario_heatmap %>% 
+  ggplot(aes(
+    x = semana_mes, 
+    y = fct_rev(dia_semana), 
+    fill = fuente)) +
+  
+  # Se ajusta la intensidad del color al poner un alpha dependiente de una variable
+  geom_tile(
+    aes(alpha = mins_diarios), 
+    color = "black", 
+    linewidth = 0.5) +
+  
+  # Dividir por meses
+  facet_wrap(~mes, scales = "free_x", nrow = 1) +
+  
+  # Ediciones estéticas
+  scale_fill_manual(values = paleta_colores) +
+  # Escala de transparencia para la intensidad
+  scale_alpha_continuous(range = c(0.1, 1)) +
+  # Aplicamos tu tema personalizado
+  tema_personalizado()
+```
+
+Guardar el gráfico:
+
+```{r}
+# ggsave(
+#  "1_graficos/calendario_heatmap_mins_diarios.svg",
+#  plot = last_plot()
+# )
+```
+
+## Hábitos de escucha: antes y después de trabajar
+
+### Horas de escucha
+
+-   Se genera una nueva variable de franja horaria a partir de la fecha (el suelo de la hora).
+
+-   Se genera una nueva variable de trabajo, dicotómica, para diferenciar el periodo de trabajo y sin trabajo.
+
+-   Se agrupa el df por hora la variable de trabajo y se suman los minutos.
+
+-   Se calculan los minutos totales por franja horaria, sumando los dos periodos.
+
+-   Tras este paso hay dos columnas con los minutos, por lo que se hace un pivot_longer y se pasa solo a una. Se cambian las categorías de esta y se eliminan duplicados.
+
+-   Se crea una tercera variable que sea la suma de los minutos en los dos periodos.
+
+**Preparación de los datos:**
+
+```{r}
+horas_escucha <- historial_original %>% 
+  filter(!is.na(fecha)) %>% 
+  
+  mutate(
+    # Pasar de fecha a franja horaria
+    franja_horaria = floor_date(fecha, unit = "hour") %>% 
+      hour(),
+    # Crerar una nueva categoría de trabajando
+    trabajando = ifelse(fecha <= ymd("2025-06-01"), 0, 1)
+  ) %>% 
+  
+  # Suma de minutos en cada franja por categoría
+  group_by(franja_horaria, trabajando) %>% 
+  summarise(
+    suma_mins = sum(tiempo_escucha , na.rm = TRUE)/60,
+  ) %>% 
+  
+  # Suma de minutos en cada franja (total)
+  group_by(franja_horaria) %>% 
+  mutate(suma_mins_total = sum(suma_mins)) %>% 
+  ungroup() %>%
+  
+  # Unir las dos columnas de minutos en una sola
+  pivot_longer(
+    cols = c(suma_mins, suma_mins_total),
+    names_to = "periodo",
+    values_to = "minutos"
+  ) %>% 
+  mutate(
+    periodo = case_when(
+      periodo == "suma_mins_total" ~ "Año",
+      periodo == "suma_mins" & trabajando == 0 ~ "Pre-trabajo",
+      TRUE ~ "Trabajando"
+    ),
+    # Se reordenan las categorías según como deben aparecer en el gráfico
+    periodo = fct_relevel(periodo, c("Pre-trabajo", "Año", "Trabajando"))
+  ) %>% 
+  
+  # Como el total de minutos se ha calculado agrupando solo por franja_horaria,
+  # Al desagrupar los casos se duplican para que hay uno para cada valor de
+  # la columna "trabajando". Por eso, se elimina uno con distinct
+  distinct(franja_horaria, periodo, minutos) %>% 
+  
+  # Se pasan los minutos a porcentaje sobre el periodo
+  group_by(periodo) %>% 
+  mutate(
+    pct = minutos / sum(minutos, na.rm = TRUE) * 100
+  ) %>% 
+  ungroup()
+  
+  
+
+```
+
+**Gráfico:**
+
+```{r}
+horas_escucha %>% 
+  ggplot(
+    aes(
+      x = franja_horaria, 
+      y = pct,
+      fill = periodo
+  )) + 
+  # Gráfico de columnas
+  geom_col(width = 0.96) +
+  # Convertirlo en circular
+  coord_polar() +
+  # Dividirlo en tres, uno para cada periodo
+  facet_wrap(~periodo)+
+  
+  # Ediciones estéticas: valores ejes, colores y tema
+  scale_x_continuous(
+    breaks = seq(0, 18, by = 6),
+    limits = c(-0.5, 24)
+  ) +
+  scale_fill_manual(
+    values = paleta_colores
+  ) +
+  tema_personalizado()
+
+```
+
+### 
+
+Guardar el gráfico:
+
+```{r}
+#ggsave(   
+#  "1_graficos/franjas_horarias_reloj.svg",   
+#  plot = last_plot() )
+```
+
+### Días de la semana
+
+Barras dobles para comparar el antes y el después. Como el código de antes pero sin los líos añadidos del total, solo mirar el % de cada día de la semana antes de trabajar y después de trabajar, para comparar.
+
+**Preparación de los datos:**
+
+```{r}
+dias_escucha <- historial_original %>% 
+  filter(!is.na(fecha)) %>% 
+  
+  mutate(
+    # Pasar de fecha a día de la semana
+    dia_semana = wday(fecha,
+                      label = TRUE,
+                      week_start = getOption("lubridate.week.start", 1)),
+    # Crerar la categoría de trabajando
+    trabajando = ifelse(fecha <= ymd("2025-06-01"), 0, 1)
+  ) %>% 
+  
+  # Suma de minutos cada día de la semana
+  group_by(dia_semana, trabajando) %>% 
+  summarise(
+    minutos = sum(tiempo_escucha , na.rm = TRUE)/60,
+  ) %>% 
+  
+  # Pasar a porcentaje
+  group_by(trabajando) %>% 
+  mutate(
+    pct = minutos / sum(minutos, na.rm = TRUE) * 100
+  ) %>% 
+  ungroup()
+```
+
+**Gráfico:**
+
+```{r}
+ggplot() +
+  geom_col(
+    data = dias_escucha %>% filter(trabajando == 0),
+    aes(x = dia_semana, y = minutos),
+    fill = paleta_colores["Pre-trabajo"],
+    position = position_nudge(x = -0.1),
+    width = 0.7
+  ) +
+  geom_col(
+    data = dias_escucha %>% filter(trabajando == 1),
+    aes(x = dia_semana, y = minutos),
+    fill = paleta_colores["Trabajando"],
+    position = position_nudge(x = +0.1),
+    width = 0.7
+  ) +
+  scale_y_continuous(labels = scales::label_percent(scale = 0.01)) +
+  labs(x = "Día de la semana",
+       y = "Porcentaje de minutos escuchados",
+       title = "Trabajar lleva a domingos más musicales",
+       subtitle = "Porcentaje de minutos de música escuchados cada día de la semana<br>antes y después de empezar a trabajar"
+       ) +
+  tema_personalizado()
+```
+
+Guardar el gráfico:
+
+```{r}
+ggsave(      
+  "1_graficos/barras_dias_semana.svg",      
+  plot = last_plot() 
+  )
+```
+
+## 
+
+## Artistas más escuchados
+
+Se obtiene, para cada mes, el top cinco de artistas más escuchados. El orden va en función del número de canciones. Para evitar empates en el top, lo que daría problemas en la visualización, se usan los minutos de escucha como segunda variable de ordenación.
+
+**Preparación de los datos:**
+
+```{r}
+top_cantantes_mes = df_artista %>% 
+  filter(!is.na(fecha)) %>% 
+  mutate(
+    # Sacar la variable del mes
+    mes = month(fecha, label = TRUE)
+  ) %>% 
+  group_by(artista_norm, mes) %>% 
+  
+  # Canciones y minutos de escucha de cada cantante cada mes
+  summarise(
+    artista = first(artista),
+    canciones_escuchadas = n(),
+    tiempo_escuchado = sum(tiempo_escucha)/60
+    ) %>% 
+  
+  # Obtener el top 5 de canciones más escuchadas cada mes
+  group_by(mes) %>%
+  arrange(
+    desc(canciones_escuchadas), 
+    desc(tiempo_escuchado)) %>%
+  mutate(posicion = row_number()) %>%
+  filter(posicion <= 5) %>%
+  ungroup()
+```
+
+**Gráfico:**
+
+```{r}
+top_cantantes_mes %>% 
+  ggplot(aes(
+    x = mes, 
+    y = posicion, 
+    color = artista_norm
+    )) +
+  geom_point(aes(size = canciones_escuchadas)) +
+  # Se aumenta el tamaño de los puntos
+  scale_size_continuous(range = c(3, 15)) +
+  
+  # Se añade texto con el nombre para ver quienes son y poder añadirles luego foto
+  geom_text(
+    aes(label = artista),
+    vjust = -4) +
+  scale_y_reverse(breaks = 1:5) +
+  tema_personalizado()
+
+```
+
+Guardar el gráfico:
+
+```{r}
+# ggsave(         
+#   "1_graficos/burbujas_top_cantantes_mes.svg",         
+#   plot = last_plot()    
+#   )
+```
+
+## Discos más escuchados
+
+**Preparación de los datos:**
+
+1.  Se agrupa por canción para ver cuántas veces se ha escuchado cada una de ellas (se usa key, no canción, para evitar errores en la agrupación como consecuencia de discrepancias en los nombres).
+2.  Se ordena de menor a mayor la base de datos según el número de veces que se haya escuchado cada canción.
+3.  *(Se normaliza el nombre del álbum para la agrupación del paso 4. Cuando se ejecutó el código sin esta edición, hubo matcheos que no se detectaron buen por diferencias en algunos nombres.)*
+4.  Se agrupa en función del álbum.
+5.  Se deja el primer caso de cada álbum. Como anteriormente se ordenó de menor a mayor, este primer caso será la canción del disco que menos veces se haya escuchado. De esta manera se tiene en cuenta que muchas canciones no se han escuchado con el disco sino de manera individualizada.
+6.  En el caso de las canciones sueltas, Spotify asigna en la etiqueta álbum el nombre de la canción. Como consecuencia, existe una presencia desproporcionada de estos en el top, ya que un single se escucha más veces que un álbum, se ha revisado a mano el top y aplicado un filter con los *10 álbumes reales* que más se han escuchado.
+7.  Se calcula el % de escuchas de cada álbum sobre el total.
+
+```{r}
+top_albums <- historial_original %>% 
+  filter(
+    !album %in% c("0_canciones_sueltas", "0_cancines_sueltas"),
+    !is.na(album)) %>% 
+  group_by(key) %>% 
+  summarise(
+    veces = n(),
+    cancion = first(cancion),
+    album = first(album),
+    artista = first(artista)) %>% 
+  arrange(veces) %>% 
+  mutate(album_norm = album %>% 
+           str_to_lower() %>% 
+           stri_trans_general("Latin-ASCII") %>%
+           str_remove_all("[[:punct:]]") %>%
+           str_squish() %>% 
+           str_replace_all(" ", "")) %>% 
+  group_by(album_norm) %>%
+  summarise(
+    album = first(album),
+    veces = first(veces),
+    cancion = first(cancion),
+    artista = first(artista)
+  ) %>% 
+  arrange(desc(veces)) %>% 
+  filter(
+    album %in% c(
+      "TRES CREUS", "BBO", "El secreto", "DISOBEY VOL. II",
+      "PARIS TAPES", "Gracias A Dios", "Jamila", "Maracucho Bueno Muere Chiquito",
+      "Countach 93", "VISIÓN TÚNEL", "Last 2 People on Earth", "DISOBEY VOL. I"
+      )) %>% 
+  mutate(
+    prc = veces / sum(veces),
+    ymax = cumsum(prc),
+    ymin = lag(ymax, default = 0)
+  )
+
+```
+
+**Gráfico:**
+
+```{r}
+top_albums %>% 
+  mutate(album = fct_reorder(album, veces, .desc = TRUE)) %>%   
+  ggplot(aes(
+    ymax = ymax, 
+    ymin = ymin, 
+    xmax = 4, 
+    xmin = 3, 
+    fill = album)) +
+  geom_rect(color = "white", linewidth = 0.2) +
+  coord_polar(theta = "y") +
+  xlim(c(1,4)) +
+  scale_fill_grey() +
+  tema_personalizado() +
+  theme(axis.text = element_blank())
+```
+
+Guardar el gráfico:
+
+```{r}
+#ggsave(         
+#   "1_graficos/donut_discos.svg",         
+#   plot = last_plot()    
+#   )
+```
+
+Se hace un segundo gráfico sencillo de burbujas para tener los tamaños de cada disco según las veces que se hayan escuchado
+
+```{r}
+top_albums %>%
+  mutate(album = fct_reorder(album, veces, .desc = TRUE)) %>%   
+  ggplot(aes(
+    x = album,
+    y = 1,
+    size = veces
+  )) +
+  geom_point(color = "white") +
+  tema_personalizado()
+  
+
+#ggsave(         
+#   "1_graficos/tamaños_discos.svg",         
+#   plot = last_plot()    
+#   )
+```
+
+## Canciones más escuchadas
+
+**Preparación de los datos:**
+
+Se usa el df de *top_canciones* generado en el apartado de estadísticas generales para filtrar los datos originales. Este df filtrado se agrupa en función de la key y de el mes, para ver cuántas veces se escuchó cada una de las canciones cada mes.
+
+```{r}
+top_10_canciones <- top_canciones %>% 
+  head(10) %>% 
+  pull(key)
+
+
+g_top_canciones <- historial_original %>%
+  filter(key %in% top_10_canciones) %>% 
+  mutate(mes = month(fecha, label = TRUE)) %>% 
+  group_by(key, mes) %>% 
+  summarise(
+    veces_escuchada = n(),
+    cancion = first(cancion),
+    artista = first(artista),
+    .groups = "drop"
+  ) %>% 
+  mutate(key = fct_relevel(key, top_10_canciones))
+```
+
+**Gráfico:**
+
+```{r}
+g_top_canciones %>% 
+  group_by(key) %>% 
+  # Variable de 0 a 1 para la transparencia por canción
+  mutate(intensidad_local = veces_escuchada / max(veces_escuchada,
+                                                  na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  ggplot(aes(x = mes, y = veces_escuchada)) + 
+
+  geom_col(aes(alpha = intensidad_local), 
+           fill = paleta_colores["local"]) + 
+  
+  facet_wrap(~key, nrow = 10, scales = "fixed") + 
+  
+  scale_alpha_continuous(range = c(0.3, 1)) + 
+  
+  tema_personalizado() +
+  # Por los ajustes del tema personalizado el texto de cada categoría del facet
+  # aparece en un gris muy oscuro, por lo que no se ven. Se cambian a blanco.
+  theme(
+    strip.text = element_text(
+      size = 8,
+      color = "white",
+      face = "bold")
+  )
+  
+
+```
+
+Guardar el gráfico:
+
+```{r}
+ggsave(         
+  "1_graficos/barras_top_canciones.svg",         
+  plot = last_plot()    
+  )
+```
